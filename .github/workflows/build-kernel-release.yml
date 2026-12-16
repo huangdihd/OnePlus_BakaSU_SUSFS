@@ -708,12 +708,30 @@ jobs:
         run: |
           set -euo pipefail
           echo "::group::Install dependencies"
-          sudo apt-get -o Acquire::Retries=3 update -qq
+
+          # Remove third-party repos that cause rate-limiting/403s on GitHub runners
+          sudo rm -f /etc/apt/sources.list.d/*microsoft*.list /etc/apt/sources.list.d/*azure*.list || true
+
+          # Retry loop for network resilience
+          for i in {1..5}; do
+            echo "Attempt $i: apt-get update..."
+            if sudo apt-get update -qq; then
+              break
+            fi
+            if [ "$i" -eq 5 ]; then
+              echo "❌ Failed after 5 attempts."
+              exit 1
+            fi
+            sleep 3
+          done
+
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates build-essential clang lld flex bison \
             libelf-dev libssl-dev libncurses-dev zlib1g-dev liblz4-tool \
             libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz
+
           sudo apt-get clean
+
           echo "✅ Dependencies installed"
           echo "::endgroup::"
 
@@ -1030,6 +1048,58 @@ jobs:
           git tag "$NEW_TAG"
           git push origin "$NEW_TAG"
 
+      - name: Download KSU Manager
+        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
+        if: ${{ inputs.ksu_type == 'KSU' }}
+        continue-on-error: true
+        with:
+          ksu-type: ksu
+          dist-dir: ./downloaded-artifacts
+          commit-hash: ${{ needs.set-op-model.outputs.ksu_resolved_hash }}
+          github-token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Download BakaSU Manager
+        if: ${{ inputs.ksu_type == 'BakaSU' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="Baka-SU/BakaSU"
+          WORKFLOW="Build Manager"
+          SHA="${{ needs.set-op-model.outputs.ksu_resolved_hash }}"
+          DIST="./downloaded-artifacts"
+
+          RUN_ID=$(gh run list \
+            --repo "${REPO}" \
+            --commit "${SHA}" \
+            --workflow "${WORKFLOW}" \
+            --json databaseId,status,conclusion \
+            --jq '[.[] | select(.status == "completed" and .conclusion == "success")][0].databaseId // empty')
+
+          if [ -z "${RUN_ID}" ]; then
+            echo "::warning::No completed '${WORKFLOW}' run found for commit ${SHA} on ${REPO}; skipping BakaSU Manager APK upload."
+            exit 0
+          fi
+
+          rm -rf /tmp/_bakasu_manager_dl
+          mkdir -p /tmp/_bakasu_manager_dl "${DIST}"
+
+          if ! gh run download "${RUN_ID}" --repo "${REPO}" --name "Manager-release" -D /tmp/_bakasu_manager_dl; then
+            echo "::warning::Could not download Manager-release artifact from ${REPO} run ${RUN_ID} (PAT_TOKEN with actions:read may be required for cross-repo artifact download)."
+            rm -rf /tmp/_bakasu_manager_dl
+            exit 0
+          fi
+
+          apk=$(find /tmp/_bakasu_manager_dl -type f -name '*.apk' | head -n1)
+          if [ -n "${apk}" ]; then
+            cp "${apk}" "${DIST}/bakasu_release.apk"
+            echo "✅ Staged BakaSU Manager APK: ${DIST}/bakasu_release.apk (from run ${RUN_ID})"
+          else
+            echo "::warning::No APK found in Manager-release artifact for run ${RUN_ID}"
+          fi
+          rm -rf /tmp/_bakasu_manager_dl
+
       - name: 📝 Generate Device List and Final Release Notes
         id: generate-notes
         run: |
@@ -1110,7 +1180,7 @@ jobs:
             feature_flags=$(jq -r --arg MODEL "$model" --arg ORIG_MODEL "$possible_orig_model" --arg OS "$os_ver" '
               ([ .[] | select(.model == $ORIG_MODEL and .os_version == $OS) ][0]) //
               ([ .[] | select(.model == $MODEL      and .os_version == $OS) ][0]) |
-              "\(.hmbird // false)\t\(.susfs // false)\t\(.bbr // false)\t\(.bbg // false)\t\(.ttl // false)\t\(.ip_set // false)\t\(.unicode // false)\t\(.ds // false)\t\(.ntsync // false)"
+              "\(.hmbird // false)\t\(.susfs // false)\t\(.bbr // false)\t\(.bbg // false)\t\(.ttl // false)\t\(.ip_set // false)\t\(.unicode // false)\t\(.ds // false)\t\(.ntsync // false)\t\(.sdp900ma // false)\t\(.usbadb_gate // false)"
             ' <<< "$JSON_BUILD_DATA")
             
             features=()
@@ -1119,7 +1189,7 @@ jobs:
               echo "Warning: No JSON entry found for model: $model" >&2
               features_str="N/A"
             else
-              IFS=$'\t' read -r hmbird susfs bbr bbg ttl ip_set unicode ds ntsync <<< "$feature_flags"
+              IFS=$'\t' read -r hmbird susfs bbr bbg ttl ip_set unicode ds ntsync sdp900ma usbadb_gate <<< "$feature_flags"
               
               # Build features string based on boolean values
               [[ "$hmbird" == "true" ]] && features+=("🐦 HMBIRD")
@@ -1131,6 +1201,8 @@ jobs:
               [[ "$unicode" == "true" ]] && features+=("🔧 Unicode Fix")
               [[ "$ds" == "true" ]] && features+=("💻 Droidspaces")
               [[ "$ntsync" == "true" ]] && features+=("🔃 NTSync")
+              [[ "$sdp900ma" == "true" ]] && features+=("🔌 Faster SDP Charging")
+              [[ "$usbadb_gate" == "true" ]] && features+=("♆♆ USB-ADB Gate")
               
               total=${#features[@]}
               if [ $total -eq 0 ]; then
@@ -1260,7 +1332,8 @@ jobs:
             - ✅ SUS_MAP - Memory mapping protection
             - ✅ AVC_SPOOF - Spoof Procfs avc denial logs
           - **Ptrace Leak Fix** - For kernels < 5.16
-          - **Unicode Fix** - Prevent path traversal and other detections using non-printable Unicode codepoints [Experimental]
+          - **Unicode Fix** - Prevent path traversal and other detections using non-printable Unicode codepoints
+          - **USB-ADB Gating** - Control adb state based on USB connection state
           
           ### 🚀 Performance & Networking
           - **BBRv1** - Improved TCP congestion control
@@ -1268,15 +1341,17 @@ jobs:
           - **IP Set & IPv6 NAT Support** - Advanced firewall capabilities and IPv6 NAT Support
           - **TTL Target Support** - Network packet manipulation
           - **LTO (Link Time Optimization)** - Optimized binary size and performance
+          - **MLGO** - Machine Learning-Guided Optimization to generate better optimised images
           - **ccache-accelerated builds** - Faster compilation times
           - **Optimisation Patches** - Memory, I/O, CPU scheduler, network and other general tunings
           
           ### 🔧 System Features
           - **TMPFS_XATTR** - Extended attributes for tmpfs (Mountify support)
           - **TMPFS_POSIX_ACL** - POSIX ACLs for tmpfs
-          - **HMBIRD SCX** - Scheduler extensions for all SM8750/MT6991 devices
+          - **HMBIRD SCX** - Scheduler extensions for all SM8735/SM8750/MT6991 devices
           - **Droidspaces** - Support Portable Linux containers to run full Linux environments.
           - **NTSync** - Provide high-performance, low-latency synchronization primitives compatible with the Windows NT kernel API
+          - **Faster SDP charging** - Allow 900mA instead of 500mA for (SDP) USB data ports. (Host data port must support 900ma[USB 3.0 ports])
           
           ---
           
@@ -1325,17 +1400,19 @@ jobs:
           ### This Release
           - Migrated to Action input menu for KSU/BakaSU choice.
           - Updated SUSFS to $SUSFS_BASE_VERSION.
-          - Added HMBIRD support for all SM8750/MT6991 devices.
+          - Added HMBIRD support for all SM8735/SM8750/MT6991 devices.
           - Improved ccache build system.
           - Enhanced SUSFS hiding capabilities.
           - Added IP_SET, IPv6 NAT and TTL support.
           - Added TMPFS_XATTR and TMPFS_POSIX_ACL support for Mountify.
           - Added Ptrace leak fix for kernels < 5.16.
-          - Compiler optimizations (${{ inputs.optimize_level }}).
+          - Compiler optimizations (${{ inputs.optimize_level }} & MLGO).
           - Additional General Optimisations.
           - Unicode Bypass Fix
           - Droidspaces Support
           - NTSync Support
+          - Allow 900mA instead of 500mA for (SDP) USB data ports.
+          - USB-ADB Gating
           
           ### Previous Releases
           See [Releases Page](${{ github.server_url }}/${{ github.repository }}/releases)
@@ -1368,6 +1445,13 @@ jobs:
       - name: 📤 Upload Release Assets Dynamically
         run: |
           for file in ./downloaded-artifacts/*.zip; do
+            if [ -f "$file" ]; then
+              echo "Uploading $file..."
+              gh release upload "${{ env.NEW_TAG }}" "$file" --clobber
+            fi
+          done
+
+          for file in ./downloaded-artifacts/*.apk; do
             if [ -f "$file" ]; then
               echo "Uploading $file..."
               gh release upload "${{ env.NEW_TAG }}" "$file" --clobber

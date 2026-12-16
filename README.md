@@ -74,7 +74,7 @@ Flashing this kernel will not void your warranty, but there is always a risk of 
 - 🖧 **BBRv3**: Improved TCP congestion control
 - 🚦 **CAKE and PIE qdisc Support**: Better Net Schedulers
 - ✅ **LTO**: Link Time Optimisation enabled
-- ✅ **MGLO** - Machine Learning-Guided Optimization to generate better optimisated images
+- ✅ **MLGO** - Machine Learning-Guided Optimization to generate better optimised images
 - 🚀 **Optimisation patches**: Memory, I/O, CPU scheduler, network and other general tunings
 - 🌐 **TTL Target Support**: Network packet manipulation
 - 🧱 **IP Set & IPv6 NAT Support**: Advanced firewall capabilities and IPv6 NAT Support
