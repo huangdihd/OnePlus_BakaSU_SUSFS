@@ -141,7 +141,10 @@ jobs:
                                 dl_url = f"{base_url}/{name}/+archive/{rev}.tar.gz"
                             elif "github.com" in base_url:
                                 dl_url = f"{base_url}/{name}/archive/{rev}.tar.gz"
-                            elif "git.codelinaro.org" in base_url or "gitlab.com" in base_url:
+                            elif "git.codelinaro.org" in base_url:
+                                short_name = name.rstrip('/').split('/')[-1]
+                                dl_url = f"{base_url}/{name}/-/archive/{rev}/{short_name}-{rev}.tar.gz"
+                            elif "gitlab.com" in base_url:
                                 dl_url = f"{base_url}/{name}/-/archive/{rev}.tar.gz"
                             else:
                                 error_msg = f"❌ [FATAL] Unknown toolchain provider for: {base_url}"
@@ -185,7 +188,24 @@ jobs:
           else
             echo "📥 Not found. Downloading ${{ matrix.type_label }} from source..."
             
-            aria2c -x16 -s16 -k1M -j5 --file-allocation=none --console-log-level=error --summary-interval=0 --retry-wait=5 --max-tries=10 -o "$FILENAME" "${{ matrix.url }}"
+            DL_URL="${{ matrix.url }}"
+            ARIA_ARGS=(
+              --file-allocation=none
+              --console-log-level=error
+              --summary-interval=0
+              --retry-wait=5
+              --max-tries=10
+              --user-agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            )
+            if [[ "$DL_URL" == *"git.codelinaro.org"* ]]; then
+              ARIA_ARGS+=(-x1 -s1 --header="Referer: https://git.codelinaro.org/")
+            elif [[ "$DL_URL" == *"gitlab.com"* ]]; then
+              ARIA_ARGS+=(-x1 -s1)
+            else
+              ARIA_ARGS+=(-x16 -s16 -k1M -j5)
+            fi
+            
+            aria2c "${ARIA_ARGS[@]}" -o "$FILENAME" "$DL_URL"
             
             FILE_SIZE=$(stat -c%s "$FILENAME")
             MAX_SIZE=2000000000 # ~1.86GB

@@ -19,11 +19,17 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         ((i += 1))
       fi
       ;;
+    --out=*)
+      out="${args[$i]#--out=}"
+      ;;
     -d|--dir)
       if (( i + 1 < ${#args[@]} )); then
         dir="${args[$((i + 1))]}"
         ((i += 1))
       fi
+      ;;
+    --dir=*)
+      dir="${args[$i]#--dir=}"
       ;;
     http://*|https://*)
       url="${args[$i]}"
@@ -31,10 +37,17 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 
-susfs_prefix="https://gitlab.com/simonpunk/susfs4ksu/-/archive/"
-if [[ "$url" == "${susfs_prefix}"* ]]; then
-  ref="${url#${susfs_prefix}}"
+ref=""
+susfs_web_prefix="https://gitlab.com/simonpunk/susfs4ksu/-/archive/"
+susfs_api_re='^https://gitlab\.com/api/v4/projects/simonpunk(%2[Ff]|/)susfs4ksu/repository/archive\.tar\.gz\?(.*&)?sha=([^&]+)'
+if [[ "$url" == "${susfs_web_prefix}"* ]]; then
+  ref="${url#${susfs_web_prefix}}"
   ref="${ref%%/*}"
+elif [[ "$url" =~ $susfs_api_re ]]; then
+  ref="${BASH_REMATCH[3]}"
+fi
+
+if [[ -n "$ref" ]]; then
   archive="${GITHUB_WORKSPACE}/susfs-archives/susfs4ksu-${ref}.tar.gz"
 
   if [[ -z "$out" ]]; then
