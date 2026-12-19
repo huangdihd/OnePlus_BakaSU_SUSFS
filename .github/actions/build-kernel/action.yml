@@ -147,6 +147,8 @@ runs:
         bindgen="$OP_BINDGEN"
         ds="$OP_DS"
         ntsync="$OP_NTSYNC"
+        sdp900ma="$OP_SDP900MA"
+        usbadb_gate="$OP_USBADB_GATE"
         optimize='${{ inputs.optimize_level }}'
         mlgo='${{ inputs.mlgo }}'
         
@@ -284,6 +286,18 @@ runs:
           errors+=("Input 'ntsync' cannot be empty")
         elif [[ "$ntsync" != "true" && "$ntsync" != "false" ]]; then
           errors+=("Input 'ntsync' contains invalid characters. Allowed: 'true' or 'false'. Got: '$ntsync'")
+        fi
+
+        if [[ -z "$sdp900ma" ]]; then
+          errors+=("Input 'sdp900ma' cannot be empty")
+        elif [[ "$sdp900ma" != "true" && "$sdp900ma" != "false" ]]; then
+          errors+=("Input 'sdp900ma' contains invalid characters. Allowed: 'true' or 'false'. Got: '$sdp900ma'")
+        fi
+
+        if [[ -z "$usbadb_gate" ]]; then
+          errors+=("Input 'usbadb_gate' cannot be empty")
+        elif [[ "$usbadb_gate" != "true" && "$usbadb_gate" != "false" ]]; then
+          errors+=("Input 'usbadb_gate' contains invalid characters. Allowed: 'true' or 'false'. Got: '$usbadb_gate'")
         fi
         
         case "$optimize" in
@@ -1451,6 +1465,8 @@ runs:
             fi
           fi
         fi
+        patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
+
         echo "✅ SUSFS patches applied"
 
         echo "Add SUSFS Configuration Settings"
@@ -1626,6 +1642,9 @@ runs:
 
         copied_modules=""
         SOC="${OP_BRANCH#*/}"
+        # Upstream WildKernels/kernel_patches names overlay .ko files with A14/A15/A16;
+        # translate the fork's OOS<NN> naming only for filename lookup.
+        MODULE_OVERLAY_OS="${OP_OS_VERSION/OOS/A}"
 
         declare -A selected_file=()
         declare -A selected_priority=()
@@ -1633,10 +1652,10 @@ runs:
 
         # Define suffixes in order of priority (1 to 7)
         suffixes=(
-          "_${OP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}.ko"
-          "_${SOC}_${OP_OS_VERSION}_${KERNEL_FULL_VER}.ko"
-          "_${OP_MODEL}_${OP_OS_VERSION}.ko"
-          "_${SOC}_${OP_OS_VERSION}.ko"
+          "_${OP_MODEL}_${MODULE_OVERLAY_OS}_${KERNEL_FULL_VER}.ko"
+          "_${SOC}_${MODULE_OVERLAY_OS}_${KERNEL_FULL_VER}.ko"
+          "_${OP_MODEL}_${MODULE_OVERLAY_OS}.ko"
+          "_${SOC}_${MODULE_OVERLAY_OS}.ko"
           "_${OP_MODEL}.ko"
           "_${SOC}.ko"
           "_${KERNEL_FULL_VER}.ko"
@@ -1699,7 +1718,9 @@ runs:
           fi
         done
 
-        ccache --set-config=extra_files_to_hash="$copied_modules"
+        if [ -n "$copied_modules" ]; then
+          echo "CCACHE_EXTRAFILES=$copied_modules" >> "$GITHUB_ENV"
+        fi
         
         echo "Patching optimized_mem_operations.patch"
         if ! patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/optimized_mem_operations.patch"; then
@@ -1882,6 +1903,92 @@ runs:
         fi
         
         echo "✅ Other patches applied"
+        echo "::endgroup::"
+
+    - name: Add Faster SDP Charging support
+      if: ${{ env.OP_SDP900MA == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add Faster SDP Charging support"
+        cd "$COMMON_KERNEL_FOLDER"
+        patch -p1 < "$KERNEL_PATCHES_FOLDER/oneplus/0001-misc-oplus-sdp-900ma.patch"
+        echo "✅ Faster SDP Charging support patch applied"
+        echo "::endgroup::"
+
+    - name: Add USB based ADB gating support
+      if: ${{ env.OP_USBADB_GATE == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add USB based ADB gating support"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        # Upstream's 0002-kernelsu-usbadb-gate-rc.patch matches tiann/KernelSU's
+        # 4-space KERNEL_SU_RC layout, while BakaSU uses tab indentation and an
+        # extra blank line. Pre-inject the exact added RC lines from upstream's
+        # patch when patch --dry-run does not match so apply.sh sees it as
+        # already applied and finishes wiring up the driver cleanly.
+        KSU_RC_FILE="$KSU_FOLDER/kernel/runtime/ksud_integration.c"
+        KSU_RC_PATCH="$KERNEL_PATCHES_FOLDER/common/usbadb-gate/patches/0002-kernelsu-usbadb-gate-rc.patch"
+        if [ -f "$KSU_RC_FILE" ] && ! grep -q 'usbadb_gate' "$KSU_RC_FILE"; then
+          if ! (cd "$KSU_FOLDER" && patch -p1 --dry-run -s < "$KSU_RC_PATCH") >/dev/null 2>&1; then
+            echo "Standard usbadb_gate RC patch context differs (e.g. BakaSU formatting); injecting RC block into $KSU_RC_FILE"
+            python3 - "$KSU_RC_FILE" "$KSU_RC_PATCH" <<'PY'
+        import re
+        import sys
+        from pathlib import Path
+
+        rc_file = Path(sys.argv[1])
+        patch_file = Path(sys.argv[2])
+
+        added = []
+        in_hunk = False
+        for line in patch_file.read_text().splitlines(keepends=True):
+            if line.startswith("@@"):
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                added.append(line[1:])
+            elif line.startswith("--- ") or line.startswith("diff "):
+                break
+
+        if not added or not any("usbadb_gate" in line for line in added):
+            raise SystemExit("Failed to extract usbadb_gate RC lines from patch")
+
+        text = rc_file.read_text()
+        m = re.search(r'(?m)^([ \t]*"\\n";\r?\n// clang-format on)', text)
+        if not m:
+            raise SystemExit(f"Could not find KERNEL_SU_RC terminator in {rc_file}")
+
+        rc_file.write_text(text[:m.start()] + "".join(added) + text[m.start():])
+        PY
+          fi
+        fi
+
+        chmod +x "$KERNEL_PATCHES_FOLDER/common/usbadb-gate/patches/apply.sh"
+        "$KERNEL_PATCHES_FOLDER/common/usbadb-gate/patches/apply.sh" "$COMMON_KERNEL_FOLDER" "$KSU_FOLDER"
+
+        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
+        CONFIG_USBADB_GATE=y
+        EOF
+
+        case "$OP_BRANCH" in
+          wild/sm*)
+            printf 'CONFIG_USBADB_GATE_UDC_STATE="%s"\n' \
+                "/sys/class/udc/a600000.dwc3/state" \
+                >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          ;;
+          *)
+            printf 'CONFIG_USBADB_GATE_UDC_STATE="%s"\n' \
+                "/sys/class/udc/11200000.usb/state" \
+                >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          ;;
+        esac
+
+        echo "✅ USB based ADB gating support patch applied"
         echo "::endgroup::"
 
     - name: Apply NTSync Patch
@@ -2809,6 +2916,8 @@ runs:
           echo "Unicode Fix: ${{ env.OP_UNICODE }}"
           echo "NTSync: ${{ env.OP_NTSYNC }}"
           echo "Droidspaces: ${{ env.OP_DS }}"
+          echo "Faster SDP Charging Support: ${{ env.OP_SDP900MA }}"
+          echo "USB based ADB gating support: ${{ env.OP_USBADB_GATE }}"
           echo ""
           echo "Image SHA256: ${{ steps.collect_stats.outputs.image_sha256 }}"
           echo "AnyKernel3 ZIP SHA256: ${{ steps.create_zip.outputs.zip_sha256 }}"
@@ -2875,6 +2984,8 @@ runs:
           echo "| **Unicode Fix** | ${{ env.OP_UNICODE }} |"
           echo "| **NTSync** | ${{ env.OP_NTSYNC }} |"
           echo "| **Droidspaces** | ${{ env.OP_DS }} |"
+          echo "| **Faster SDP Charging Support** | ${{ env.OP_SDP900MA }} |"
+          echo "| **USB based ADB gating support** | ${{ env.OP_USBADB_GATE }} |"
           
           echo ""
           echo "### 📊 Build Metrics"
